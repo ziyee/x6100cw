@@ -1,0 +1,124 @@
+# 在 GitHub 上构建 v0.3.15 + CW 自由文字发报的整卡镜像
+#
+# 仓库里只放两样东西：本 workflow + 源码压缩包（OpenX6X00-v0.3.15+cwpanel.tar.gz）。
+# 本 workflow 负责解压源码、补 clone LVGL、拉 buildroot 树（钉住 v0.3.15 的提交）、编译、上传镜像。
+#
+# 触发：Actions 页面 → 左侧 "Build image (cw)" → 右侧 "Run workflow" → 运行。
+# 产物：页面底部 Artifacts，两个文件（x6100 / x6200 各一）
+#   OpenX6X00-x6100-<分支名>-sdcard.img.zip   ← 解压后刷 SD 卡
+#   update.tar.gz 无官方签名，设备会拒收，忽略它即可。
+name: Build image (cw)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - model: x6100
+            tree: AetherX6100Buildroot
+            tree_ref: 273083c94bbfd23325b6cbd2c296746202caf533
+            out: OpenX6X00-x6100
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      # 源码压缩包文件名（仓库根目录），换版本时只改这里
+      PKG: OpenX6X00-v0.3.15+cwpanel.tar.gz
+      # 压缩包内顶层目录名
+      GUI: openx6x00-cw
+      X6CI_IMAGES: ${{ matrix.tree }}/build/images
+      X6CI_IMG: ${{ matrix.out }}-${{ github.ref_name }}-sdcard.img
+
+    steps:
+    # 全量 buildroot 构建要的磁盘比 runner 默认剩下的多，先腾
+    - name: Free Disk Space (Ubuntu)
+      uses: jlumbroso/free-disk-space@main
+      with:
+        tool-cache: false
+        android: true
+        dotnet: true
+        haskell: true
+        large-packages: false
+        docker-images: true
+        swap-storage: true
+
+    - name: check free space
+      run: df -h
+
+    # 本仓库只含压缩包和本 workflow
+    - name: Checkout this repository
+      uses: actions/checkout@v4
+      with:
+        path: pkg
+
+    # 解压源码树到 $GITHUB_WORKSPACE/openx6x00-cw
+    - name: Unpack the GUI tree
+      run: |
+        tar -xzf pkg/${{ env.PKG }} -C "$GITHUB_WORKSPACE"
+        ls -la "$GITHUB_WORKSPACE/${{ env.GUI }}" | head -20
+
+    # LVGL 上游是子模块，这里按名字浅克隆，压缩包因此不带 lvgl 目录内容
+    - name: Get LVGL (neon_draw)
+      run: git clone --depth 1 --branch neon_draw https://github.com/gdyuldin/lvgl.git "$GITHUB_WORKSPACE/${{ env.GUI }}/lvgl"
+
+    # buildroot 树用上游公开 fork，钉住 v0.3.15 对应的提交（含 U-Boot 等子模块）
+    - name: Checkout buildroot
+      uses: actions/checkout@v4
+      with:
+        submodules: true
+        repository: Guru-RF/${{ matrix.tree }}
+        ref: ${{ matrix.tree_ref }}
+        path: ${{ matrix.tree }}
+
+    - name: Prepare ccache timestamp
+      id: ccache_cache_timestamp
+      shell: cmake -P {0}
+      run: |
+        string(TIMESTAMP current_date "%Y-%m-%d-%H;%M;%S" UTC)
+        file(APPEND "$ENV{GITHUB_OUTPUT}" "timestamp=${current_date}")
+
+    - name: Restore ccache
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.buildroot-ccache
+        key: ${{ runner.os }}-${{ matrix.model }}-ccache-${{ steps.ccache_cache_timestamp.outputs.timestamp }}
+        restore-keys: |
+          ${{ runner.os }}-${{ matrix.model }}-ccache-
+
+    # 没有 UPDATE_SIGNING_KEY，打出的 update.tar.gz 无签名（设备拒收）；我们只要同批产物里的 sdcard.img
+    - name: Build
+      run: |
+        MODEL=${{ matrix.model }} \
+        GUI_DIR="$GITHUB_WORKSPACE/${{ env.GUI }}" \
+        BR_DIR="$GITHUB_WORKSPACE/${{ matrix.tree }}" \
+          bash "$GITHUB_WORKSPACE/${{ env.GUI }}/buildroot/local-build.sh"
+
+    - name: Save ccache
+      if: always()
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.buildroot-ccache
+        key: ${{ runner.os }}-${{ matrix.model }}-ccache-${{ steps.ccache_cache_timestamp.outputs.timestamp }}
+
+    - name: Name and zip the image
+      run: |
+        cd $X6CI_IMAGES
+        mv ${{ matrix.out }}-local-sdcard.img "$X6CI_IMG"
+        zip "$X6CI_IMG.zip" "$X6CI_IMG"
+        ls -la "$X6CI_IMG.zip"
+
+    - name: Upload image
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ env.X6CI_IMG }}.zip
+        path: ${{ env.X6CI_IMAGES }}/${{ env.X6CI_IMG }}.zip
+        retention-days: 30
